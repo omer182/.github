@@ -3,8 +3,16 @@
 #   push to the default branch   tests, image :latest and :sha-<short>
 #   other branches, pull requests  tests, and the image is built but not pushed
 #   push of a tag v*             tests, image :<version>, :<major>.<minor>, :latest,
-#                                a GitHub release with generated notes (if the tag has none),
+#                                a GitHub release with its written release notes,
 #                                and a message in the homeserver's hs-info Telegram chat
+#
+# Every v* tag needs written release notes: a few plain lines on what changed for the
+# people using the app. Without them the run stops before anything is built. Either:
+#
+#   gh release create v1.2.3 --target main --title v1.2.3 --notes-file notes.md   (creates the tag too)
+#   git tag -a v1.2.3 -F notes.md --cleanup=verbatim && git push origin v1.2.3
+#
+# GitHub's generated notes ("What's Changed", "Full Changelog") don't count.
 #
 # Call it from a repo (.github/workflows/ci.yml):
 #
@@ -82,8 +90,51 @@ on:
         required: false
 
 jobs:
+  notes:
+    if: inputs.release && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      notes: ${{ steps.notes.outputs.notes }}
+    steps:
+      - name: Written release notes
+        id: notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # Drops the lines GitHub generates. Prints nothing if only headings or the version are left.
+          written() {
+            tr -d '\r' \
+              | sed -E -e '/^-----BEGIN .*SIGNATURE-----$/,$d' \
+                       -e '/^<!-- Release notes generated/d' \
+                       -e '/^\*\*Full Changelog\*\*/d' \
+                       -e '/^\* .* (in|made their first contribution in) https:\/\/github\.com\/[^ ]+\/pull\/[0-9]+$/d' \
+              | awk -v tag="$TAG" '
+                  { text = text $0 "\n"; l = tolower($0); sub(/^ *(release )?/, "", l); sub(/[ .]+$/, "", l) }
+                  l != "" && l !~ /^#/ && l != tolower(tag) && l != tolower(substr(tag, 2)) { real = 1 }
+                  END { if (real) printf "%s", text }'
+          }
+          notes=$(gh release view "$TAG" --json body --jq .body 2>/dev/null | written || true)
+          if [ -z "$notes" ]; then   # no release yet, or an empty one: use an annotated tag's message
+            read -r type sha < <(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha')
+            if [ "$type" = tag ]; then
+              notes=$(gh api "repos/$GH_REPO/git/tags/$sha" --jq .message | written)
+            fi
+          fi
+          if [ -z "$notes" ]; then
+            echo "::error title=No release notes for $TAG::Nothing was built or announced. Write what changed, then run: gh release create $TAG --title $TAG --notes-file notes.md (or gh release edit $TAG --notes-file notes.md if the release exists), and re-run this workflow."
+            exit 1
+          fi
+          eof="NOTES_$(openssl rand -hex 12)"
+          printf 'notes<<%s\n%s\n%s\n' "$eof" "$notes" "$eof" >> "$GITHUB_OUTPUT"
+
   test:
-    if: inputs.test-command != ''
+    needs: notes
+    if: ${{ !cancelled() && inputs.test-command != '' && needs.notes.result != 'failure' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -105,8 +156,8 @@ jobs:
         run: bash -euo pipefail -c "$TEST_COMMAND"
 
   build:
-    needs: test
-    if: ${{ !cancelled() && inputs.build-image && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
+    needs: [notes, test]
+    if: ${{ !cancelled() && inputs.build-image && needs.notes.result != 'failure' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -168,8 +219,8 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ steps.cfg.outputs.image }}
 
   release:
-    needs: [test, build]
-    if: ${{ !cancelled() && inputs.release && startsWith(github.ref, 'refs/tags/v') && (needs.test.result == 'success' || needs.test.result == 'skipped') && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    needs: [notes, test, build]
+    if: ${{ !cancelled() && needs.notes.result == 'success' && (needs.test.result == 'success' || needs.test.result == 'skipped') && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -178,13 +229,14 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ github.ref_name }}
+      NOTES: ${{ needs.notes.outputs.notes }}
     steps:
       - name: Publish the GitHub release
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; keeping its notes."
+            gh release edit "$TAG" --notes "$NOTES"
           else
-            gh release create "$TAG" --verify-tag --generate-notes --title "$TAG"
+            gh release create "$TAG" --verify-tag --notes "$NOTES" --title "$TAG"
           fi
       - name: Announce in hs-info
         env:
@@ -195,8 +247,8 @@ jobs:
             echo "::warning::HS_RELEASE_SECRET is not set on this repo, so the release was not announced."
             exit 0
           fi
-          gh release view "$TAG" --json body,url \
-            | jq -c --arg repo "$GITHUB_REPOSITORY" --arg tag "$TAG" '{repo: $repo, tag: $tag, url: .url, notes: .body}' > payload.json
+          gh release view "$TAG" --json url \
+            | jq -c --arg repo "$GITHUB_REPOSITORY" --arg tag "$TAG" '{repo: $repo, tag: $tag, url: .url, notes: env.NOTES}' > payload.json
           code=$(curl -sS -o response.txt -w '%{http_code}' --retry 3 --retry-all-errors --max-time 30 \
             -X POST "$ANNOUNCE_URL" -H 'Content-Type: application/json' \
             -H "Authorization: Bearer $HS_RELEASE_SECRET" --data-binary @payload.json) || code=000
